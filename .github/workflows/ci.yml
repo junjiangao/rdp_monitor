@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [ "master" ]
+  pull_request:
+    branches: [ "master" ]
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        target:
+          - x86_64-pc-windows-msvc
+          - x86_64-pc-windows-gnu
+
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Install MinGW (GNU target only)
+        if: matrix.target == 'x86_64-pc-windows-gnu'
+        shell: powershell
+        run: |
+          choco install mingw -y --no-progress
+          echo "C:\tools\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Upload artifact (MSVC)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp_monitor-x86_64-msvc
+          path: target/x86_64-pc-windows-msvc/release/rdp_monitor.exe
+
+      - name: Upload artifact (MinGW)
+        if: matrix.target == 'x86_64-pc-windows-gnu'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp_monitor-x86_64-mingw
+          path: target/x86_64-pc-windows-gnu/release/rdp_monitor.exe
