@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        target:
+          - x86_64-pc-windows-msvc
+          - x86_64-pc-windows-gnu
+
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Install MinGW (GNU target only)
+        if: matrix.target == 'x86_64-pc-windows-gnu'
+        shell: powershell
+        run: |
+          choco install mingw -y --no-progress
+          echo "C:\tools\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package
+        shell: powershell
+        run: |
+          $suffix = "${{ matrix.target }}" -replace 'x86_64-pc-windows-', ''
+          $version = "${{ github.ref_name }}"
+          $dir = "rdp_monitor-${suffix}-${version}"
+          New-Item -ItemType Directory -Path $dir
+          Copy-Item "target/${{ matrix.target }}/release/rdp_monitor.exe" $dir/
+          Copy-Item README.md $dir/
+          Copy-Item LICENSE $dir/
+          Compress-Archive -Path $dir -DestinationPath "${dir}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp_monitor-${{ matrix.target }}-${{ github.ref_name }}
+          path: rdp_monitor-*.zip
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect zip files
+        shell: bash
+        run: |
+          mkdir -p release_assets
+          find artifacts -name "*.zip" -exec cp {} release_assets/ \;
+          ls -la release_assets/
+
+      - name: Create Release and Upload Assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --title "${{ github.ref_name }}" \
+            --generate-notes \
+            release_assets/*.zip
