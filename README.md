@@ -1,5 +1,7 @@
 # RDP Monitor
 
+[![CI](https://github.com/junjiangao/rdp_monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/junjiangao/rdp_monitor/actions/workflows/ci.yml)
+
 Windows 远程桌面服务监听工具。以 Windows 服务方式运行在被远程的服务器上，持续监控 RDP 服务状态和客户端连接活动，在异常断连时自动诊断根因并输出环境快照，辅助运维人员排查 RDP 连接问题。
 
 ## 功能特性
