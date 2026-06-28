@@ -341,7 +341,7 @@ fn get_memory_status() -> (u32, u64) {
 }
 
 /// 收集 UP 状态网卡的 IPv4 信息（使用 GetAdaptersInfo，更简单）
-fn collect_adapters() -> Vec<AdapterInfo> {
+pub(crate) fn collect_adapters() -> Vec<AdapterInfo> {
     let mut adapters = Vec::new();
 
     unsafe {

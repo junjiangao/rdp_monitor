@@ -4,6 +4,7 @@ mod event_log;
 mod logger;
 mod monitor;
 mod net_check;
+mod rdp_check;
 mod rdp_sessions;
 mod rdp_status;
 mod service;
@@ -28,6 +29,8 @@ enum Commands {
     Uninstall,
     /// 前台运行（调试用）
     Run,
+    /// 检查 RDP 环境状态（一键检测）
+    Check,
 }
 
 fn main() -> Result<()> {
@@ -37,6 +40,10 @@ fn main() -> Result<()> {
     let config = Arc::new(config::Config::load()?);
 
     match &cli.command {
+        Some(Commands::Check) => {
+            let report = rdp_check::check_environment(config.monitor.rdp_port);
+            println!("{}", report);
+        }
         Some(Commands::Install) => {
             service::install_service(&config)?;
         }
