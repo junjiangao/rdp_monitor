@@ -9,7 +9,6 @@ pub enum ServiceState {
     Running,
     ContinuePending,
     PausePending,
-    #[allow(dead_code)]
     Paused,
     Unknown(u32),
 }
@@ -24,6 +23,7 @@ impl From<u32> for ServiceState {
             v if v == SERVICE_RUNNING.0 => Self::Running,
             v if v == SERVICE_CONTINUE_PENDING.0 => Self::ContinuePending,
             v if v == SERVICE_PAUSE_PENDING.0 => Self::PausePending,
+            v if v == SERVICE_PAUSED.0 => Self::Paused,
             _ => Self::Unknown(v),
         }
     }
@@ -97,20 +97,24 @@ impl RdpStatusMonitor {
 
                 if needed as usize > buf.len() {
                     tracing::warn!("Service status buffer too small, needed={}", needed);
-                    return Ok(self.last_state);
+                    return Ok(None);
                 }
 
-                let svc_status: &SERVICE_STATUS_PROCESS =
-                    unsafe { &*(buf.as_ptr() as *const SERVICE_STATUS_PROCESS) };
+                let svc_status = unsafe {
+                    buf.as_ptr()
+                        .cast::<SERVICE_STATUS_PROCESS>()
+                        .read_unaligned()
+                };
 
                 let state_code = svc_status.dwCurrentState.0;
                 let current: ServiceState = state_code.into();
 
                 if self.last_state != Some(current) {
                     if let Some(prev) = self.last_state {
-                        tracing::info!("{} 服务状态变化: {} -> {}", self.name, prev, current);
+                        tracing::info!(previous = %prev, state = %current, pid = svc_status.dwProcessId,
+                            win32_exit = svc_status.dwWin32ExitCode, service_exit = svc_status.dwServiceSpecificExitCode, "term_service_state_changed");
                     } else {
-                        tracing::info!("{} 服务初始状态: {}", self.name, current);
+                        tracing::info!(state = %current, pid = svc_status.dwProcessId, "term_service_state_observed");
                     }
                     self.last_state = Some(current);
                 }
@@ -122,9 +126,5 @@ impl RdpStatusMonitor {
                 Err(e.into())
             }
         }
-    }
-
-    pub fn last_state(&self) -> Option<ServiceState> {
-        self.last_state
     }
 }

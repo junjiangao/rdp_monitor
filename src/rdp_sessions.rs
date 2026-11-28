@@ -1,10 +1,11 @@
 use std::fmt;
-use std::mem;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ptr;
 
 use anyhow::Result;
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::RemoteDesktop::*;
+use chrono::{DateTime, Utc};
 use windows::core::PWSTR;
+use windows::Win32::System::RemoteDesktop::*;
 
 /// 终端服务会话连接状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,249 +69,178 @@ impl fmt::Display for SessionState {
     }
 }
 
-/// 终端服务会话信息
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
-    pub session_id: u32,
+    pub id: u32,
     pub state: SessionState,
-    pub user_name: Option<String>,
-    pub client_name: Option<String>,
-    pub client_ip: Option<String>,
+    pub protocol_confirmed: bool,
+    pub locked: Option<bool>,
+    pub logon: Option<DateTime<Utc>>,
+    pub connected: Option<DateTime<Utc>>,
+    pub station: Option<String>,
+    pub user: Option<String>,
+    pub domain: Option<String>,
+    pub client: Option<String>,
+    pub client_ip: Option<IpAddr>,
 }
 
 impl fmt::Display for SessionInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Session[{}] state={}", self.session_id, self.state)?;
-        if let Some(ref name) = self.user_name {
-            write!(f, " user=\"{}\"", name)?;
-        }
-        if let Some(ref ip) = self.client_ip {
-            write!(f, " ip={}", ip)?;
-        }
-        if let Some(ref client) = self.client_name {
-            write!(f, " client=\"{}\"", client)?;
-        }
-        Ok(())
+        write!(f, "session={} state={} rdp_confirmed={} locked={:?} logon={:?} connected={:?} station={:?} user={:?} domain={:?} client={:?} reported_client_ip={:?}",
+            self.id, self.state, self.protocol_confirmed, self.locked, self.logon, self.connected,
+            self.station, self.user, self.domain, self.client, self.client_ip)
     }
 }
 
-/// WTS 会话快照
-#[derive(Debug, Clone)]
-pub struct SessionSnapshot {
-    pub sessions: Vec<SessionInfo>,
+impl SessionInfo {
+    pub fn keep_disconnect_metadata(&mut self, previous: &Self) {
+        if self.logon.is_some() && previous.logon.is_some() && self.logon != previous.logon {
+            return;
+        }
+        if matches!(
+            self.state,
+            SessionState::Disconnected | SessionState::Reset | SessionState::Down
+        ) {
+            self.protocol_confirmed |= previous.protocol_confirmed;
+            self.logon = self.logon.or(previous.logon);
+            self.connected = self.connected.or(previous.connected);
+            self.user = self.user.take().or_else(|| previous.user.clone());
+            self.domain = self.domain.take().or_else(|| previous.domain.clone());
+            self.client = self.client.take().or_else(|| previous.client.clone());
+            self.client_ip = self.client_ip.or(previous.client_ip);
+        }
+    }
 }
 
-impl SessionSnapshot {
-    pub fn new(sessions: Vec<SessionInfo>) -> Self {
-        Self { sessions }
+pub fn current_sessions() -> Result<Vec<SessionInfo>> {
+    let mut sessions = ptr::null_mut();
+    let mut count = 0;
+    unsafe { WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut sessions, &mut count)? };
+    let _buffer = WtsBuffer(sessions.cast());
+    if sessions.is_null() || count == 0 {
+        return Ok(Vec::new());
     }
-
-    /// 返回当前快照与上一轮快照之间的差异事件
-    pub fn diff(&self, other: &SessionSnapshot) -> Vec<SessionEvent> {
-        use std::collections::HashMap;
-
-        let current_map: HashMap<u32, &SessionInfo> =
-            self.sessions.iter().map(|s| (s.session_id, s)).collect();
-        let prev_map: HashMap<u32, &SessionInfo> =
-            other.sessions.iter().map(|s| (s.session_id, s)).collect();
-
-        let mut events = Vec::new();
-
-        // 新出现的会话
-        for (&id, &info) in current_map.iter() {
-            if !prev_map.contains_key(&id) {
-                events.push(SessionEvent::Connected(info.clone()));
+    let sessions = unsafe { std::slice::from_raw_parts(sessions, count as usize) };
+    let mut remote = sessions
+        .iter()
+        .filter_map(|session| {
+            let id = session.SessionId;
+            let state = SessionState::from(session.State);
+            if id == 0 || state == SessionState::Listen || id == u32::MAX {
+                return None;
             }
-        }
-
-        // 消失的会话
-        for (&id, &info) in prev_map.iter() {
-            if !current_map.contains_key(&id) {
-                events.push(SessionEvent::Disconnected(info.clone()));
+            let station = (!session.pWinStationName.is_null())
+                .then(|| unsafe { session.pWinStationName.to_string() }.ok())
+                .flatten()
+                .filter(|value| !value.is_empty());
+            let protocol = query(id, WTSClientProtocolType).and_then(|(buffer, bytes)| {
+                (bytes >= size_of::<u16>())
+                    .then(|| unsafe { buffer.0.cast::<u16>().read_unaligned() })
+            });
+            let rdp_station = station
+                .as_deref()
+                .is_some_and(|name| name.to_ascii_lowercase().starts_with("rdp-"));
+            let protocol_confirmed = protocol == Some(2) || rdp_station;
+            let user = query_string(id, WTSUserName);
+            let possible_disconnected_rdp = state == SessionState::Disconnected
+                && station.is_none()
+                && user.is_some()
+                && matches!(protocol, None | Some(0));
+            if !protocol_confirmed && !possible_disconnected_rdp {
+                return None;
             }
-        }
-
-        // 状态变化的会话
-        for (&id, &cur_info) in current_map.iter() {
-            if let Some(&prev_info) = prev_map.get(&id)
-                && cur_info.state != prev_info.state
-            {
-                events.push(SessionEvent::StateChanged {
-                    session_id: id,
-                    from: prev_info.clone(),
-                    to: cur_info.clone(),
-                });
-            }
-        }
-
-        events
-    }
+            let details = session_details(id);
+            Some(SessionInfo {
+                id,
+                state,
+                station,
+                user,
+                protocol_confirmed,
+                logon: details
+                    .as_ref()
+                    .and_then(|details| filetime(details.LogonTime)),
+                connected: details
+                    .as_ref()
+                    .and_then(|details| filetime(details.ConnectTime)),
+                locked: details.and_then(|details| match details.SessionFlags as u32 {
+                    WTS_SESSIONSTATE_LOCK => Some(true),
+                    WTS_SESSIONSTATE_UNLOCK => Some(false),
+                    _ => None,
+                }),
+                domain: query_string(id, WTSDomainName),
+                client: query_string(id, WTSClientName),
+                client_ip: query_client_ip(id),
+            })
+        })
+        .collect::<Vec<_>>();
+    remote.sort_by_key(|session| session.id);
+    Ok(remote)
 }
 
-/// 会话变化事件
-#[derive(Debug, Clone)]
-pub enum SessionEvent {
-    Connected(SessionInfo),
-    Disconnected(SessionInfo),
-    StateChanged {
-        session_id: u32,
-        from: SessionInfo,
-        to: SessionInfo,
-    },
-}
+struct WtsBuffer(*mut std::ffi::c_void);
 
-impl fmt::Display for SessionEvent {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Connected(info) => write!(f, "Connected {}", info),
-            Self::Disconnected(info) => write!(f, "Disconnected {}", info),
-            Self::StateChanged {
-                session_id,
-                from,
-                to,
-            } => {
-                write!(
-                    f,
-                    "StateChange Session[{}] {} -> {}",
-                    session_id, from.state, to.state
-                )
-            }
+impl Drop for WtsBuffer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { WTSFreeMemory(self.0) };
         }
     }
 }
 
-/// WTS 会话轮询器
-pub struct RdpSessionMonitor {
-    last_snapshot: Option<SessionSnapshot>,
-}
-
-impl RdpSessionMonitor {
-    pub fn new() -> Self {
-        Self {
-            last_snapshot: None,
-        }
-    }
-
-    /// 获取当前所有会话的快照
-    pub fn current_snapshot() -> Result<SessionSnapshot> {
-        unsafe {
-            let mut pp_session_info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
-            let mut p_count: u32 = 0;
-
-            let handle = WTS_CURRENT_SERVER_HANDLE;
-
-            WTSEnumerateSessionsW(handle, 0, 1, &mut pp_session_info, &mut p_count)?;
-
-            let sessions_raw = std::slice::from_raw_parts(pp_session_info, p_count as usize);
-            let mut sessions = Vec::with_capacity(p_count as usize);
-
-            for raw in sessions_raw {
-                let session_id = raw.SessionId;
-                let state: SessionState = raw.State.into();
-
-                let user_name = query_session_string(handle, session_id, WTSUserName);
-                let client_name = query_session_string(handle, session_id, WTSClientName);
-                let client_ip = query_client_ip(handle, session_id);
-
-                sessions.push(SessionInfo {
-                    session_id,
-                    state,
-                    user_name,
-                    client_name,
-                    client_ip,
-                });
-            }
-
-            WTSFreeMemory(pp_session_info as *mut _);
-            Ok(SessionSnapshot::new(sessions))
-        }
-    }
-
-    /// 执行一次轮询，返回检测到的会话变化事件列表
-    pub fn poll(&mut self) -> Result<Vec<SessionEvent>> {
-        let snapshot = Self::current_snapshot()?;
-        let events = match &self.last_snapshot {
-            Some(prev) => snapshot.diff(prev),
-            None => Vec::new(),
-        };
-        self.last_snapshot = Some(snapshot);
-        Ok(events)
-    }
-
-    #[allow(dead_code)]
-    pub fn last_snapshot(&self) -> Option<&SessionSnapshot> {
-        self.last_snapshot.as_ref()
-    }
-}
-
-/// 查询会话的指定信息字段（字符串类型）
-unsafe fn query_session_string(
-    handle: HANDLE,
-    session_id: u32,
-    info_class: WTS_INFO_CLASS,
-) -> Option<String> {
+fn query(id: u32, class: WTS_INFO_CLASS) -> Option<(WtsBuffer, usize)> {
     let mut buffer = PWSTR::null();
-    let mut bytes_returned: u32 = 0;
-
-    let result = unsafe {
-        WTSQuerySessionInformationW(
-            handle,
-            session_id,
-            info_class,
-            &mut buffer,
-            &mut bytes_returned,
-        )
-    };
-
-    if result.is_err() || buffer.is_null() || bytes_returned == 0 {
-        return None;
+    let mut size = 0;
+    unsafe {
+        WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, id, class, &mut buffer, &mut size)
     }
-
-    let len = (bytes_returned / 2) as usize;
-    let slice = unsafe { std::slice::from_raw_parts(buffer.0, len) };
-    let actual_len = slice.iter().position(|&c| c == 0).unwrap_or(len);
-    let s = String::from_utf16_lossy(&slice[..actual_len]);
-
-    unsafe { WTSFreeMemory(buffer.0 as *mut _) };
-    if s.is_empty() { None } else { Some(s) }
+    .ok()?;
+    let buffer = WtsBuffer(buffer.0.cast());
+    (!buffer.0.is_null()).then_some((buffer, size as usize))
 }
 
-/// 查询客户端 IP 地址（从 WTSClientAddress 结构体解析）
-unsafe fn query_client_ip(handle: HANDLE, session_id: u32) -> Option<String> {
-    let mut buffer = PWSTR::null();
-    let mut bytes_returned: u32 = 0;
+fn query_string(id: u32, class: WTS_INFO_CLASS) -> Option<String> {
+    let (buffer, size) = query(id, class)?;
+    let text = unsafe { std::slice::from_raw_parts(buffer.0.cast::<u16>(), size / 2) };
+    let text = text.split(|&unit| unit == 0).next()?;
+    (!text.is_empty()).then(|| String::from_utf16_lossy(text))
+}
 
-    let result = unsafe {
-        WTSQuerySessionInformationW(
-            handle,
-            session_id,
-            WTSClientAddress,
-            &mut buffer,
-            &mut bytes_returned,
-        )
-    };
-
-    if result.is_err() || buffer.is_null() || bytes_returned == 0 {
+fn query_client_ip(id: u32) -> Option<IpAddr> {
+    let (buffer, bytes) = query(id, WTSClientAddress)?;
+    if bytes < size_of::<WTS_CLIENT_ADDRESS>() {
         return None;
     }
+    let address = unsafe { buffer.0.cast::<WTS_CLIENT_ADDRESS>().read_unaligned() };
+    let ip = match address.AddressFamily {
+        2 => IpAddr::V4(Ipv4Addr::from(
+            <[u8; 4]>::try_from(&address.Address[2..6]).ok()?,
+        )),
+        23 => IpAddr::V6(Ipv6Addr::from(
+            <[u8; 16]>::try_from(&address.Address[..16]).ok()?,
+        )),
+        _ => return None,
+    }
+    .to_canonical();
+    (!ip.is_unspecified()).then_some(ip)
+}
 
-    // WTSClientAddress 返回 WTS_CLIENT_ADDRESS 结构体
-    let min_size = mem::size_of::<u32>() as u32 + 4;
-    if bytes_returned < min_size {
-        unsafe { WTSFreeMemory(buffer.0 as *mut _) };
+fn session_details(id: u32) -> Option<WTSINFOEX_LEVEL1_W> {
+    let (buffer, size) = query(id, WTSSessionInfoEx)?;
+    if size < size_of::<WTSINFOEXW>() {
         return None;
     }
+    let info = unsafe { buffer.0.cast::<WTSINFOEXW>().read_unaligned() };
+    (info.Level == 1).then(|| unsafe { info.Data.WTSInfoExLevel1 })
+}
 
-    let buf = unsafe { std::slice::from_raw_parts(buffer.0 as *const u8, bytes_returned as usize) };
-    let addr_family = u32::from_ne_bytes(buf[0..4].try_into().unwrap());
-
-    // AF_INET = 2
-    let result = if addr_family == 2 && buf.len() >= 10 {
-        Some(format!("{}.{}.{}.{}", buf[6], buf[7], buf[8], buf[9]))
-    } else {
-        None
-    };
-
-    unsafe { WTSFreeMemory(buffer.0 as *mut _) };
-    result
+fn filetime(ticks: i64) -> Option<DateTime<Utc>> {
+    if ticks <= 0 {
+        return None;
+    }
+    const UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+    let ticks = ticks - UNIX_EPOCH;
+    DateTime::from_timestamp(
+        ticks.div_euclid(10_000_000),
+        (ticks.rem_euclid(10_000_000) * 100) as u32,
+    )
 }

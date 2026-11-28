@@ -11,7 +11,6 @@
 
 use std::mem;
 
-use anyhow::Result;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::*;
 
@@ -196,54 +195,13 @@ fn check_term_service() -> Option<bool> {
     }
 }
 
-/// 检查端口是否在监听
+/// 检查 IPv4 或 IPv6 上是否有 TCP 监听。
 fn check_port(port: u16) -> bool {
-    check_port_raw(port).unwrap_or_default()
-}
-
-fn check_port_raw(port: u16) -> Result<bool> {
-    use windows::Win32::NetworkManagement::IpHelper::*;
-    use windows::Win32::Networking::WinSock::AF_INET;
-
-    unsafe {
-        let mut buf_size: u32 = 0;
-        let _ = GetExtendedTcpTable(
-            None,
-            &mut buf_size as *mut u32,
-            false,
-            AF_INET.0.into(),
-            TCP_TABLE_OWNER_PID_LISTENER,
-            0,
-        );
-        if buf_size == 0 {
-            return Ok(false);
-        }
-
-        let mut buf = vec![0u8; buf_size as usize];
-        let result = GetExtendedTcpTable(
-            Some(buf.as_mut_ptr() as *mut _),
-            &mut buf_size,
-            false,
-            AF_INET.0.into(),
-            TCP_TABLE_OWNER_PID_LISTENER,
-            0,
-        );
-        if result != 0 {
-            return Ok(false);
-        }
-
-        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-        let count = table.dwNumEntries;
-        let rows =
-            std::slice::from_raw_parts(&table.table as *const MIB_TCPROW_OWNER_PID, count as usize);
-        let target = port.to_be() as u32;
-        for row in rows.iter().take(count as usize) {
-            if row.dwState == 2 && row.dwLocalPort == target {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
+    let (ipv4, ipv6) = net_check::tcp_snapshot(port);
+    [ipv4, ipv6]
+        .into_iter()
+        .flatten()
+        .any(|table| !table.listener_pids.is_empty())
 }
 
 /// 检查注册表：网络级别认证(NLA)状态
@@ -294,10 +252,10 @@ fn get_adapter_summary() -> String {
     }
 
     let total = adapters.len();
-    let up = adapters.iter().filter(|a| a.is_up).count();
+    let up = adapters.iter().filter(|a| a.is_up == Some(true)).count();
     let ips: Vec<&str> = adapters
         .iter()
-        .filter(|a| a.is_up)
+        .filter(|a| a.is_up == Some(true))
         .flat_map(|a| a.ipv4_addresses.iter().map(|s| s.as_str()))
         .collect();
 

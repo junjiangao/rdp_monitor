@@ -31,8 +31,48 @@ jobs:
           choco install mingw -y --no-progress
           echo "C:\tools\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+      - name: Test
+        run: cargo test --locked --target ${{ matrix.target }}
+
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Smoke test Windows service
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = New-Item -ItemType Directory "$env:ProgramFiles\RdpMonitorCI"
+          $exe = Join-Path $dir 'rdp_monitor.exe'
+          Copy-Item 'target/x86_64-pc-windows-msvc/release/rdp_monitor.exe' $exe
+          & $exe install
+          if ($LASTEXITCODE -ne 0) { throw 'Service install failed' }
+          try {
+            $service = Get-Service RdpMonitor
+            $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(25))
+            $identity = (Get-CimInstance Win32_Service -Filter "Name='RdpMonitor'").StartName
+            if ($identity -ne 'LocalSystem') { throw "Unexpected service identity: $identity" }
+            & $exe sessions
+            if ($LASTEXITCODE -ne 0) { throw 'WTS inventory failed' }
+            $limit = (Get-Date).AddSeconds(15)
+            $ready = $false
+            do {
+              Start-Sleep -Milliseconds 500
+              $logs = Get-ChildItem (Join-Path $dir 'logs') -Filter 'rdp_monitor.*.log'
+              $ready = $logs -and (Select-String -Path $logs.FullName -Pattern '(?=.*event_log_ready)(?=.*channel="Security")')
+            } until ($ready -or (Get-Date) -ge $limit)
+            if (!$ready) {
+              $logs | ForEach-Object { Get-Content $_.FullName }
+              throw 'No confirmation of a readable Security log'
+            }
+            Stop-Service RdpMonitor
+            $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
+            if (!(Select-String -Path $logs.FullName -Pattern 'monitor_stopped')) {
+              throw 'Missing orderly shutdown log'
+            }
+          } finally {
+            & $exe uninstall
+          }
 
       - name: Upload artifact (MSVC)
         if: matrix.target == 'x86_64-pc-windows-msvc'
