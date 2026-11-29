@@ -1,6 +1,6 @@
 //! Windows 服务注册/卸载/运行入口
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -10,6 +10,7 @@ use windows_service::service_manager::*;
 
 use crate::config::Config;
 use crate::logger;
+use crate::monitor::Command;
 
 /// 全局配置引用（由 run_as_service 设置，service_dispatcher::start 回调中读取）
 static SERVICE_CONFIG: OnceLock<Arc<Config>> = OnceLock::new();
@@ -40,11 +41,40 @@ pub fn install_service(config: &Config) -> Result<()> {
         account_password: None,
     };
 
-    let service = manager.create_service(&service_info, ServiceAccess::CHANGE_CONFIG)?;
-    service.set_description(&config.service.service_description)?;
+    let service = manager.create_service(
+        &service_info,
+        ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::DELETE,
+    )?;
+    let setup = (|| -> Result<()> {
+        service.set_description(&config.service.service_description)?;
+        let actions = [5, 15, 60]
+            .into_iter()
+            .map(|seconds| ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(seconds),
+            })
+            .collect();
+        service.update_failure_actions(ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
+            reboot_msg: None,
+            command: None,
+            actions: Some(actions),
+        })?;
+        service.set_failure_actions_on_non_crash_failures(true)?;
+        service.start::<&str>(&[])?;
+        Ok(())
+    })();
+    if let Err(error) = setup {
+        if let Err(rollback) = service.delete() {
+            return Err(error.context(format!(
+                "Service installation failed and cleanup failed: {rollback}"
+            )));
+        }
+        return Err(error.context("Service installation failed"));
+    }
 
     println!(
-        "Service '{}' installed successfully.",
+        "Service '{}' installed and start requested.",
         config.service.service_name
     );
     Ok(())
@@ -77,13 +107,13 @@ pub fn run_foreground(config: Arc<Config>) -> Result<()> {
 
     tracing::info!("RDP Monitor started (foreground mode)");
 
-    let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+    let (tx, rx) = mpsc::channel();
     ctrlc::set_handler(move || {
-        let _ = shutdown_tx.send(());
+        let _ = tx.send(Command::Stop);
     })
-    .expect("Failed to set Ctrl+C handler");
+    .context("Failed to set Ctrl+C handler")?;
 
-    crate::monitor::run_monitor(&config, shutdown_rx)?;
+    crate::monitor::run_monitor(&config, rx);
 
     tracing::info!("RDP Monitor stopped");
     Ok(())
@@ -124,11 +154,19 @@ extern "system" fn service_main_entry(_argc: u32, _argv: *mut *mut u16) {
 
 /// 服务核心逻辑
 fn run_service_main(config: Arc<Config>) -> Result<()> {
-    let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+    let (tx, rx) = mpsc::channel();
 
     let event_handler = move |control_event| match control_event {
         ServiceControl::Stop | ServiceControl::Shutdown => {
-            let _ = shutdown_tx.send(());
+            let _ = tx.send(Command::Stop);
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::SessionChange(change) => {
+            let _ = tx.send(Command::Session {
+                id: change.notification.session_id,
+                reason: change.reason,
+                time: chrono::Utc::now(),
+            });
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -142,46 +180,56 @@ fn run_service_main(config: Arc<Config>) -> Result<()> {
     let status_handle = service_control_handler::register(service_name, event_handler)
         .context("Failed to register service control handler")?;
 
-    // 报告 StartPending
-    status_handle.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::StartPending,
-        controls_accepted: ServiceControlAccept::STOP,
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::from_secs(10),
-        process_id: None,
-    })?;
-
-    // 初始化日志
-    let _guard = logger::init_logging(&config.log_dir_abs(), &config.logging.log_level)
-        .context("Failed to initialize logging")?;
-
-    // 初始化完成，报告 Running
-    status_handle.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP,
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::default(),
-        process_id: None,
-    })?;
-
-    tracing::info!("RDP Monitor service started");
-
-    let result = crate::monitor::run_monitor(&config, shutdown_rx);
-
-    status_handle.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Stopped,
-        controls_accepted: ServiceControlAccept::empty(),
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::default(),
-        process_id: None,
-    })?;
-
-    tracing::info!("RDP Monitor service stopped");
+    let report = |state, accepted, exit_code, checkpoint, wait_hint| {
+        status_handle.set_service_status(ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: state,
+            controls_accepted: accepted,
+            exit_code,
+            checkpoint,
+            wait_hint,
+            process_id: None,
+        })
+    };
+    let no_controls = ServiceControlAccept::empty();
+    let ok = ServiceExitCode::NO_ERROR;
+    report(
+        ServiceState::StartPending,
+        no_controls,
+        ok,
+        1,
+        Duration::from_secs(10),
+    )?;
+    let result = (|| -> Result<()> {
+        let log_dir = config.log_dir_abs();
+        let _guard = logger::init_logging(&log_dir, &config.logging.log_level)
+            .with_context(|| format!("Failed to initialize logging in {}", log_dir.display()))?;
+        report(
+            ServiceState::Running,
+            ServiceControlAccept::STOP
+                | ServiceControlAccept::SHUTDOWN
+                | ServiceControlAccept::SESSION_CHANGE,
+            ok,
+            0,
+            Duration::ZERO,
+        )?;
+        tracing::info!("RDP Monitor service started");
+        crate::monitor::run_monitor(&config, rx);
+        report(
+            ServiceState::StopPending,
+            no_controls,
+            ok,
+            1,
+            Duration::from_secs(10),
+        )?;
+        tracing::info!("RDP Monitor service stopped");
+        Ok(())
+    })();
+    let code = if result.is_ok() {
+        ok
+    } else {
+        ServiceExitCode::ServiceSpecific(1)
+    };
+    report(ServiceState::Stopped, no_controls, code, 0, Duration::ZERO)?;
     result
 }

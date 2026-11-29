@@ -1,19 +1,19 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local, TimeDelta};
+use chrono::{NaiveDate, TimeDelta, Utc};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::FormatTime;
+use tracing_subscriber::EnvFilter;
 
-/// 本地时间格式化器 — 输出形如 "2026-06-28 15:30:00.123"
-struct LocalTimer;
+/// UTC format matches Windows event timestamps and file rotation.
+struct UtcTimer;
 
-impl FormatTime for LocalTimer {
+impl FormatTime for UtcTimer {
     fn format_time(&self, w: &mut Writer<'_>) -> std::fmt::Result {
-        write!(w, "{}", Local::now().format("%Y-%m-%d %H:%M:%S%.3f"))
+        write!(w, "{}", Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ"))
     }
 }
 
@@ -32,7 +32,9 @@ pub fn init_logging(log_dir: &Path, log_level: &str) -> Result<WorkerGuard> {
         .build(log_dir)
         .context("Failed to create rolling file appender")?;
 
-    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+    let (non_blocking, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .lossy(false)
+        .finish(file_appender);
 
     let env_filter = EnvFilter::try_new(log_level).unwrap_or_else(|_| EnvFilter::new("info"));
 
@@ -46,7 +48,7 @@ pub fn init_logging(log_dir: &Path, log_level: &str) -> Result<WorkerGuard> {
         .with_thread_names(false)
         .with_file(false)
         .with_line_number(false)
-        .with_timer(LocalTimer)
+        .with_timer(UtcTimer)
         .compact()
         .finish();
 
@@ -62,58 +64,55 @@ pub fn init_logging(log_dir: &Path, log_level: &str) -> Result<WorkerGuard> {
     Ok(guard)
 }
 
-/// 清理超过保留天数的历史日志文件
-///
-/// 使用文件修改时间判断，日志清理标记 `CLEANUP_FLAG` 用于协调整合层
-/// （只在启动时和每天定期触发，避免频繁 I/O）。
+/// Remove only old files named by this appender. A retention of zero disables cleanup.
 pub fn cleanup_old_logs(log_dir: &Path, retention_days: u32) -> Result<()> {
-    let now = Local::now().naive_local();
-    let cutoff = now - TimeDelta::days(retention_days as i64);
+    if retention_days == 0 {
+        return Ok(());
+    }
+    let today = Utc::now().date_naive();
+    let Some(cutoff) = today.checked_sub_signed(TimeDelta::days(retention_days.into())) else {
+        return Ok(());
+    };
 
-    let entries = std::fs::read_dir(log_dir).context("Failed to read log directory")?;
-
-    let mut cleaned = 0u32;
-    for entry in entries.flatten() {
-        let path = entry.path();
-
-        // 只处理 .log 文件
-        if path.extension().and_then(|s| s.to_str()) != Some("log") {
+    for entry in std::fs::read_dir(log_dir).context("Failed to read log directory")? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
             continue;
         }
-
-        // 保留当前正在写入的文件（名称无日期后缀）
-        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if fname == "rdp_monitor.log" {
-            continue;
-        }
-
-        match std::fs::metadata(&path) {
-            Ok(meta) => match meta.modified() {
-                Ok(modified) => {
-                    let duration = modified
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default();
-                    if let Some(file_date) = DateTime::from_timestamp(duration.as_secs() as i64, 0)
-                    {
-                        let file_date = file_date.naive_local();
-                        if file_date < cutoff && std::fs::remove_file(&path).is_ok() {
-                            cleaned += 1;
-                        }
-                    }
-                }
-                Err(_) => continue,
-            },
-            Err(_) => continue,
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(log_date)
+            .is_some_and(|date| date < cutoff)
+        {
+            if let Err(error) = std::fs::remove_file(entry.path()) {
+                tracing::warn!(path = ?entry.path(), %error, "log_retention_remove_failed");
+            }
         }
     }
-
-    if cleaned > 0 {
-        tracing::info!(
-            "Cleaned up {} old log file(s) (retention={}d)",
-            cleaned,
-            retention_days
-        );
-    }
-
     Ok(())
+}
+
+fn log_date(name: &str) -> Option<NaiveDate> {
+    let date = name.strip_prefix("rdp_monitor.")?.strip_suffix(".log")?;
+    if date.len() != 10 {
+        return None;
+    }
+    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_only_recognizes_monitor_daily_logs() {
+        assert_eq!(
+            log_date("rdp_monitor.2026-06-28.log"),
+            NaiveDate::from_ymd_opt(2026, 6, 28)
+        );
+        assert_eq!(log_date("other.2026-06-28.log"), None);
+        assert_eq!(log_date("rdp_monitor.log"), None);
+        assert_eq!(log_date("rdp_monitor.2026-06-28.log.bak"), None);
+    }
 }

@@ -2,103 +2,55 @@
 
 [![CI](https://github.com/junjiangao/rdp_monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/junjiangao/rdp_monitor/actions/workflows/ci.yml)
 
-Windows 远程桌面服务监听工具。以 Windows 服务方式运行在被远程的服务器上，持续监控 RDP 服务状态和客户端连接活动，在异常断连时自动诊断根因并输出环境快照，辅助运维人员排查 RDP 连接问题。
+部署在 Windows 被控端的 RDP 监控服务。通过 Windows 服务控制管理器（SCM）接收会话变化通知，每秒增量读取事件日志，并定期使用 WTS 补查当前会话。服务以 LocalSystem 身份在会话 0 运行，RDP 断开或用户注销后继续监控。
 
-## 功能特性
+## 安装和查看
 
-- **一键环境检查** — 随时运行 `check` 命令，快速确认远程桌面功能、服务状态、端口、NLA 等环境配置是否正常
-- **服务状态监控** — 实时轮询 TermService（Remote Desktop Services）运行状态，状态变化自动记录
-- **客户端连接追踪** — 通过 Windows 事件日志捕获会话登录/注销/断开/重连，辅以 WTS API 轮询防止事件遗漏
-- **异常断连诊断** — 综合检查服务状态、端口监听、断开原因码（Reason Code），判定为服务问题/网络问题/客户端问题
-- **环境诊断快照** — 断开时自动收集 TCP 连接状态、ICMP 网络探测、CPU/内存使用率、网卡状态，辅助排查"服务端无响应"类问题
-- **日志记录** — 人类可读纯文本格式，按天轮转，默认保留 30 天，超期自动清理
-- **Windows 服务** — 以 SCM 服务运行，支持 `install`/`uninstall`/`run`（前台调试）子命令
-- **TOML 配置** — 可执行文件同目录下 `config.toml`，首次启动自动生成默认配置
+支持 Windows 10/11 或 Windows Server 2016+。在被控机上以管理员身份运行 PowerShell。将 EXE 放到管理员控制的位置，例如 `C:\Program Files\RdpMonitor`。请确保 EXE、配置和日志目录只允许 Administrators 与 SYSTEM 写入。日志包含用户名和客户端地址，应限制读取权限。
 
-## 使用方式
-
-```bash
-# 一键检查 RDP 环境状态（与服务互不干扰）
-rdp_monitor check
-
-# 前台调试运行（测试用）
-rdp_monitor run
-
-# 安装为 Windows 服务（自动启动）
-rdp_monitor install
-
-# 卸载服务
-rdp_monitor uninstall
-
-# 无参数 = SCM 启动服务模式
-rdp_monitor
+```powershell
+Set-Location "$env:ProgramFiles\RdpMonitor"
+.\rdp_monitor.exe install
+Get-Service RdpMonitor
+.\rdp_monitor.exe sessions
+.\rdp_monitor.exe check
+Get-ChildItem .\logs\rdp_monitor.*.log | Sort-Object LastWriteTime
 ```
 
-### check 命令详解
+`install` 注册开机启动、发出启动请求，并为服务异常退出配置 5 秒、15 秒、60 秒重启。正常停止服务不会触发恢复。前台命令 `run` 适合调试，经由 RDP 启动的前台进程会随交互登录会话结束而退出。升级已安装的旧版本时，在管理员终端运行旧版 `uninstall`，确认服务已停止后替换 EXE，再运行新版 `install`。配置和既有日志保留在原目录。
 
-`rdp_monitor check` 用于主动检查当前主机的远程桌面环境是否就绪，输出以下信息：
+`sessions` 输出当前主机可见的会话 ID、状态、锁定状态、域和用户名、客户端名称、客户端报告的 IPv4/IPv6，以及 Windows 提供的登录和连接时间。若断开会话已无协议或站点名，程序会保留已知的 RDP 标识，无法确认协议的会话会标为 `rdp_confirmed=false`。管理员可使用此命令快速检查当前状态。`check` 继续检查 RDP 开关、TermService、监听端口、NLA 和网卡状态。
 
-```
-========== RDP 环境检查报告 ==========
+## 断连排查
 
-[1] 远程桌面功能: ✅ 正常
-    注册表 fDenyTSConnections = 0，远程桌面已启用
+| 日志 | 可以确认的信息 |
+| --- | --- |
+| `scm_session_change`、`wts_session_*` | 建立、断开、登录、注销、锁定、解锁等会话通知，或 WTS 查到的会话状态及变化 |
+| `windows_rdp_event` | RdpCoreTS 131 到达服务端的连接、RemoteConnectionManager 1149 认证事件、LocalSessionManager 21–25、39、40，以及 Security 4625 的远程交互登录失败状态 |
+| `rdp_port_wfp_block` | Security 5157/5152 确认 WFP 阻止了读到的连接或报文。保留客户端地址、原始两端地址及端口、传输协议、被拦应用/PID、过滤器运行时 ID。Windows 提供 Filter Origin 时一并记录，仍可查询的活动过滤器补充名称、提供商和服务名 |
+| `rdp_disconnect_observed`、`disconnect_snapshot` | 首次发现断开时的 TermService、IPv4/IPv6 TCP 状态和监听 PID、内存与网卡等主机侧现场 |
+| `rdp_disconnect_evidence` | 汇总同一 Windows 会话在断开前后 5 秒内的原因码、发起断开的会话和注销事件，以及同一对端地址上可能相关的本机 WFP 记录 |
 
-[2] 远程桌面服务(TermService): ✅ 正常
-    服务正在运行
+日志带 UTC 时间。Windows 事件保留来源、事件编号、记录编号和可用的 Activity ID。WFP 的 PID 指流量被拦截的应用，过滤器和提供商字段用来定位执行拦截的策略。基于地址与时间的 WFP 匹配属于线索，共享 NAT 或网关时尤其需要结合源端口、Windows 事件及网关日志核对。没有 Windows 原因码、注销事件或相关 WFP 记录时，汇总记录为 `unknown`。客户端掉电、上游 VPN/防火墙丢包、NLA 阶段只被记录成网络登录失败等情况，需要相应设备或客户端日志补证。Windows 重启、系统事件滚动覆盖或通道禁用也会影响可观测范围。服务启动会补读最近 60 秒的系统事件，跨重启可能看到同一事件记录编号。
 
-[3] RDP 端口: ✅ 已监听
+### 查看或开启 Windows 审核
 
-[4] 网络级别认证(NLA): 已关闭
-    NLA 已关闭（受信任的网络级别认证已禁用），兼容旧客户端
+程序读取已有审核事件，审核策略由管理员或域 GPO 管理。可在管理员 PowerShell 中启用失败审核，GUID 跨 Windows 显示语言通用。
 
-[5] 网卡状态: UP=2/2 IP=192.168.1.100,10.0.0.5
-
-----------------------------------------
-✅ 环境通过: 远程桌面可正常使用
-========================================
-```
-
-该命令为独立进程，与已在运行的监听服务互不干扰，可随时执行。
-
-## 日志输出示例
-
-```
-2026-06-28 16:35:00.123 WARN  [日志] 会话异常断开 | id=Some(2) user=Some("admin") reason=5 诊断=客户端侧问题: 客户端网络连接中断
-2026-06-28 16:35:00.456 WARN  [诊断快照]
---- 诊断快照 ---
-TCP连接: LISTEN=1 ESTABLISHED=0 TIME_WAIT=1 CLOSE_WAIT=0 other=0
-ICMP探测: 成功 RTT=12ms
-系统资源: CPU空闲=95.2% 内存使用=42% 可用=4096MB
-网卡状态:
-  [UP] {GUID} (Intel PRO/1000) ip=192.168.1.100
---- 快照结束 ---
+```powershell
+# 5157，过滤平台连接被阻止
+auditpol.exe /set '/subcategory:{0CCE9226-69AE-11D9-BED3-505054503030}' /failure:enable
+# 4625，登录失败
+auditpol.exe /set '/subcategory:{0CCE9215-69AE-11D9-BED3-505054503030}' /failure:enable
+# 5152，按报文记录，建议只在短期排查需要时启用
+auditpol.exe /set '/subcategory:{0CCE9225-69AE-11D9-BED3-505054503030}' /failure:enable
 ```
 
-## 构建
-
-### 环境要求
-
-- Rust 2024 Edition（1.85+）
-- Windows 10/11 或 Windows Server 2016+
-- 管理员权限（安装服务时需要）
-
-### 构建步骤
-
-```bash
-# 克隆仓库
-git clone https://github.com/your-username/rdp_monitor.git
-cd rdp_monitor
-
-# 构建 release 版本
-cargo build --release
-
-# 产物位于 target/release/rdp_monitor.exe
-```
+MS 文档：[Windows 防火墙过滤器来源](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/filter-origin-documentation)、[RDP 客户端报告地址的限制](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ns-wtsapi32-wts_client_address)。
 
 ## 配置
 
-配置文件 `config.toml` 位于可执行文件同目录，首次运行自动生成：
+`config.toml` 位于 EXE 同目录，首次运行时生成。Windows 自定义 RDP 监听端口后，请同步配置 `rdp_port`。日志按 UTC 日期轮转，默认保留 30 天，设为 `0` 时停用自动清理。相对目录以 EXE 的目录为基准。
 
 ```toml
 [monitor]
@@ -116,29 +68,17 @@ service_display_name = "Remote Desktop Monitor Service"
 service_description = "Monitors RDP client connections, disconnections, and service status on the local host."
 ```
 
-## 诊断快照说明
+## 构建和验收
 
-当前场收到"服务端无响应"但 Windows 实际正常运行时，可从日志中的诊断快照获得以下信息：
+在 Windows 上使用支持 Rust 2024 Edition 的稳定工具链。
 
-| 快照数据 | 排查方向 |
-|---------|---------|
-| TCP 连接状态 | ESTABLISHED=0 表示无活跃连接；TIME_WAIT 多表示频繁重连；CLOSE_WAIT 多表示服务端未正确关闭连接 |
-| ICMP 探测 | ping 成功 = 网络已恢复（瞬断）；ping 失败 = 网络持续异常 |
-| CPU 空闲率 | <5% 表示 CPU 满载导致无响应 |
-| 内存使用率 | >95% 表示内存不足 |
-| 网卡状态 | DOWN 表示虚拟机网络适配器异常 |
-| 服务状态 | 非 Running 表示远程桌面服务异常 |
-| 端口监听 | 未监听表示服务未启动或端口被占用 |
+```powershell
+cargo test --locked
+cargo build --locked --release
+```
 
-## 典型排查场景
+上线前，可用两个客户端先后登录，记录会话 ID，然后锁定、重连和注销其中一个会话，确认另一会话持续被监控、服务仍为 Running、日志仍在追加。排查本机防火墙时，从隔离的测试客户端验证端口拦截，确认 `rdp_port_wfp_block` 能关联 Windows Security 记录。
 
-| 场景 | 推荐操作 |
-|------|---------|
-| 部署前确认环境 | `rdp_monitor check` 验证远程桌面是否就绪 |
-| 连接不上 RDP | `rdp_monitor check` 检查服务和端口状态 |
-| 间隔性断开，客户端报"服务端无响应" | 监听服务运行中，等待断开后查看日志诊断快照 |
-| 修改过 RDP 相关配置后 | `rdp_monitor check` 确认 NLA 等配置是否生效 |
+## 许可
 
-## 许可证
-
-[MIT License](LICENSE)
+[MIT](LICENSE)

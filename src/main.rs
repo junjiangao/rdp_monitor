@@ -1,5 +1,4 @@
 mod config;
-mod diagnostics;
 mod event_log;
 mod logger;
 mod monitor;
@@ -8,6 +7,7 @@ mod rdp_check;
 mod rdp_sessions;
 mod rdp_status;
 mod service;
+mod wfp;
 
 use std::sync::Arc;
 
@@ -31,15 +31,26 @@ enum Commands {
     Run,
     /// 检查 RDP 环境状态（一键检测）
     Check,
+    /// 列出当前主机的 RDP 会话
+    Sessions,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(cli.command, Some(Commands::Sessions)) {
+        let sessions = rdp_sessions::current_sessions()?;
+        println!("RDP sessions: {}", sessions.len());
+        for session in sessions {
+            println!("{session}");
+        }
+        return Ok(());
+    }
 
     // 加载配置
     let config = Arc::new(config::Config::load()?);
 
     match &cli.command {
+        Some(Commands::Sessions) => unreachable!(),
         Some(Commands::Check) => {
             let report = rdp_check::check_environment(config.monitor.rdp_port);
             println!("{}", report);
